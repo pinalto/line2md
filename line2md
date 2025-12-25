@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+LINE トークログ → Markdown 変換 CLI
+（名前は1語、1行目にグループ名を出力）
+"""
+
+import re
+import argparse
+import os
+from datetime import datetime
+
+DATE_RE = re.compile(r"^(\d{4}\.\d{2}\.\d{2})")
+TIME_RE = re.compile(r"^(\d{1,2}:\d{2})\s+(.*)$")
+
+
+def tokenize(text):
+    return re.split(r"\s+", text.strip())
+
+
+# ---------------------------------
+# テキスト解析
+# ---------------------------------
+def parse_line_entries(lines):
+    current_date = None
+    entries = []
+    last_entry = None
+
+    for line in lines:
+        line = line.rstrip()
+        # if not line:
+        #     continue
+
+        # 日付行
+        m = DATE_RE.match(line)
+        if m:
+            current_date = m.group(1)
+            continue
+
+        # 時刻＋名前＋本文
+        m = TIME_RE.match(line)
+        if m:
+            time = m.group(1)
+            rest = m.group(2)
+            tokens = tokenize(rest)
+
+            name = tokens[0]
+            msg_tokens = tokens[1:]
+
+            entry = {
+                "date": current_date,
+                "time": time,
+                "name": name,
+                "msg_tokens": msg_tokens[:]
+            }
+            entries.append(entry)
+            last_entry = entry
+            continue
+
+        # 続き行 → 本文に追加
+        if last_entry:
+            last_entry["msg_tokens"].append(f"\n{line}")
+
+    return entries
+
+
+# ---------------------------------
+# LINE 絵文字を解除
+# ---------------------------------
+def convert_line_emoji(text: str) -> str:
+    """
+    LINE絵文字形式 (xxx) を通常文字へ変換する。
+    - 名前形式 (one) → 1 などは変換
+    - 1文字ならそのまま返す (あ) → あ, (<) → <
+    - 2文字以上は括弧を残して未変換のまま返す
+    - (ひらがな/カタカナ) の形式 → カタカナに変換（条件付き）
+    - 特定絵文字 → 記号に変換
+    """
+
+    # 名前 → 文字 変換表
+    NAME_MAP = {
+        # 数字
+        "zero": "0",
+        "one": "1",
+        "two": "2",
+        "three": "3",
+        "four": "4",
+        "five": "5",
+        "six": "6",
+        "seven": "7",
+        "eight": "8",
+        "nine": "9",
+
+        # 記号名
+        "colon": ":",
+        "slash": "/",
+        "backslash": "\\",
+        "tilde": "~",
+        "underscore": "_",
+
+        # 特殊絵文字
+        "emoji": "*",
+        "car": "🚗",
+        "four-leaf clover": "🍀",
+        "heart": "❤️",
+        "heart eyes": "😍",
+        "kiss": "😘",
+        "sparkle": "✨",
+        "two hearts": "💕",
+        "いいね": "👍",
+        "きらきら": "✨",
+        "ハート": "♡",
+        "飛行機": "✈️",
+    }
+
+    # Unicode でひらがな→カタカナの差
+    HIRA_TO_KATA_DIFF = ord('ァ') - ord('ぁ')
+
+    # "(xxx)" を検出
+    pattern = re.compile(r"\(([^()]+)\)")
+
+    def replace_emoji(m):
+        inner = m.group(1)
+
+        # (ひらがな/カタカナ) の形式、条件付き
+        if "/" in inner:
+            parts = inner.split("/")
+            if len(parts) == 2:
+                hira, kata = parts
+                if len(hira) == 1 and len(kata) == 1:
+                    if 'ぁ' <= hira <= 'ん' and 'ァ' <= kata <= 'ン':
+                        # 対応しているかチェック
+                        if ord(kata) - ord(hira) == HIRA_TO_KATA_DIFF:
+                            return kata  # カタカナを返す
+
+        # 名前形式または特定絵文字
+        if inner in NAME_MAP:
+            return NAME_MAP[inner]
+
+        # 1文字 → 中身を返す
+        if len(inner) == 1:
+            return inner
+
+        # 2文字以上 → 括弧ごとそのまま返す
+        return m.group(0)
+
+    # 一旦変換
+    converted = pattern.sub(replace_emoji, text)
+
+    return converted.strip()
+
+
+# ---------------------------------
+# NotebookLM 形式整形
+# ---------------------------------
+def format_notebooklm(entries, group_name, timestamp):
+    out = []
+    # 1行目
+    out.append(f"# {group_name}")
+    out.append("")
+
+    last_date = None
+    for e in entries:
+        date = e["date"]
+        time = e["time"]
+        name = e["name"]
+        msg = " ".join(e["msg_tokens"])
+
+        # 日付見出し
+        if date != last_date:
+            out.append(f"## {date}")
+            last_date = date
+
+        if not (msg == "動画" or msg == "連絡先" or msg == "スタンプ" or msg == "画像"):
+            out.append(f"### {time} {name}")
+            out.append(convert_line_emoji(msg))
+            out.append("")
+
+    return "\n".join(out)
+
+
+# ---------------------------------
+# ファイル情報取得
+# ---------------------------------
+def get_group_name(file_path):
+    base = os.path.basename(file_path)
+    name, _ = os.path.splitext(base)
+    if name.startswith("[LINE]"):
+        name = name[len("[LINE]"):]
+    return name.strip()
+
+
+def get_file_timestamp(file_path):
+    # 更新日時を使用
+    ts = os.path.getmtime(file_path)
+    dt = datetime.fromtimestamp(ts)
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---------------------------------
+# CLI
+# ---------------------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("inputs", nargs="+", help="LINE トーク txt ファイル（複数可）")
+    args = ap.parse_args()
+
+    for input_path in args.inputs:
+        with open(input_path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+
+        entries = parse_line_entries(lines)
+        group_name = get_group_name(input_path)
+        timestamp = get_file_timestamp(input_path)
+        md = format_notebooklm(entries, group_name, timestamp)
+
+        # 出力ファイル名を自動生成
+        dirname = os.path.dirname(input_path)
+        filename = os.path.basename(input_path)
+
+        # 拡張子を除去
+        base = re.sub(r"\.[^.]+$", "", filename)
+
+        # タイムスタンプを整形
+        ts = timestamp.replace(" ", "_").replace(":", "-")
+
+        # 出力パス
+        output_path = os.path.join(dirname, "_" + base + ts + ".md")
+
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write(md)
+
+        print(f"✔ 変換完了: {output_path}")
+
+
+if __name__ == "__main__":
+    main()
